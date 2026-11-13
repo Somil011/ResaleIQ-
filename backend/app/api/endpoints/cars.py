@@ -1,0 +1,275 @@
+"""
+cars.py  –  /api/cars endpoints
+---------------------------------
+POST /api/cars/predict-and-list
+  • Accepts multipart form-data (car fields + image file)
+  • Runs CNN damage detection → damage_score  (returned in response only)
+  • Computes car_age = current_year - year
+  • Runs ML price model with exact 12 features the model was trained on
+  • Saves prediction + marketplace listing to DB
+  • Returns predicted_price, damage_score, message
+"""
+
+import datetime
+import os
+import uuid
+import pandas as pd
+import numpy as np
+from typing import List
+from fastapi import APIRouter, Depends, Form, File, UploadFile, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.models.car import Car
+from app.models.user import User
+from app.models.prediction import CarPrediction
+from app.schemas.car import PredictAndListResponse
+from app.api.dependencies import get_current_user, get_db
+from app.ml_models.model_loader import price_model, get_damage_score
+
+from typing import List
+from app.schemas.car import CarResponse
+from fastapi import HTTPException
+
+from app.models.test_drive import TestDriveRequest
+
+router = APIRouter()
+
+# GET ALL CARS
+@router.get("/", response_model=List[CarResponse])
+def get_all_cars(db: Session = Depends(get_db)):
+    return db.query(Car).all()
+
+
+# GET SINGLE CAR
+@router.get("/{car_id}", response_model=CarResponse)
+def get_car_by_id(car_id: int, db: Session = Depends(get_db)):
+    car = db.query(Car).filter(Car.id == car_id).first()
+
+    if not car:
+        raise HTTPException(status_code=404, detail="Car not found")
+
+    return car
+
+
+
+
+# ==============================
+# 🔥 FIXED FEATURE BUILDER
+# ==============================
+def build_feature_df(
+    name,
+    km_driven,
+    fuel,
+    seller_type,
+    transmission,
+    owner,
+    mileage,
+    engine,
+    max_power,
+    seats,
+    car_age,
+):
+    # Pass FULL name as the model was trained on it
+    # 🔥 FEATURE CLIPPING (STRICT)
+    engine_clipped = min(float(engine), 3000.0)
+    max_power_clipped = min(float(max_power), 200.0)
+    car_age_clipped = max(min(float(car_age), 15.0), 1.0)
+    mileage_clipped = max(min(float(mileage), 30.0), 5.0)
+    km_driven_clipped = max(min(float(km_driven), 200000.0), 1000.0)
+
+    data = {
+        "name": [name.strip()],
+        "km_driven": [km_driven_clipped],
+        "fuel": [fuel],
+        "seller_type": [seller_type],
+        "transmission": [transmission],
+        "owner": [owner],
+        "mileage": [mileage_clipped],
+        "engine": [engine_clipped],
+        "max_power": [max_power_clipped],
+        "seats": [float(seats)],
+        "car_age": [car_age_clipped],
+    }
+
+    return pd.DataFrame(data)
+
+
+# ==============================
+# 🚀 MAIN ENDPOINT
+# ==============================
+@router.post("/predict-and-list", response_model=PredictAndListResponse)
+async def predict_and_list_car(
+    name: str = Form(...),
+    year: int = Form(...),
+    km_driven: int = Form(...),
+    fuel: str = Form(...),
+    seller_type: str = Form(...),
+    transmission: str = Form(...),
+    owner: str = Form(...),
+    mileage: float = Form(...),
+    engine: int = Form(...),
+    max_power: float = Form(...),
+    seats: int = Form(...),
+    images: List[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+
+    # ==============================
+    # IMAGE SAVE
+    # ==============================
+    UPLOAD_DIR = "uploads"
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+    image_paths = []
+    first_image_bytes = None
+
+    for i, image in enumerate(images):
+        ext = os.path.splitext(image.filename)[1]
+        filename = f"{uuid.uuid4()}{ext}"
+        path = os.path.join(UPLOAD_DIR, filename)
+
+        content = await image.read()
+        if i == 0:
+            first_image_bytes = content
+
+        with open(path, "wb") as f:
+            f.write(content)
+
+        image_paths.append(f"/uploads/{filename}")
+
+    # ==============================
+    # DAMAGE MODEL
+    # ==============================
+    damage_score = get_damage_score(first_image_bytes)
+
+    # ==============================
+    # FEATURE ENGINEERING
+    # ==============================
+    current_year = datetime.datetime.now().year
+    car_age = current_year - year
+
+    # ==============================
+    # BUILD FEATURES
+    # ==============================
+    df = build_feature_df(
+        name,
+        km_driven,
+        fuel,
+        seller_type,
+        transmission,
+        owner,
+        mileage,
+        engine,
+        max_power,
+        seats,
+        car_age,
+    )
+
+    # ==============================
+    # 🔥 DEBUG PRINT
+    # ==============================
+    print("\n🚨 MODEL INPUT")
+    print(df.to_dict())
+    print("EXPECTED:", price_model.feature_names_in_)
+
+    # 🚨 DEBUG: Force validation
+    if df["car_age"].iloc[0] > 50:
+        raise ValueError("❌ car_age is wrong")
+
+    # ==============================
+    # PREDICTION
+    # ==============================
+    log_pred = price_model.predict(df)[0]
+
+    # Convert from log scale
+    price = float(np.exp(log_pred))
+
+    # 🔥 CALIBRATION LAYER
+    price = price * 1.2
+
+    # 🔥 SEGMENT-BASED ADJUSTMENT
+    if "fortuner" in name.lower():
+        price *= 1.1
+    elif "suv" in name.lower():
+        price *= 1.08
+
+    # 🔥 STABILIZATION (LATEST TUNING)
+    # Less aggressive damping for realistic market range
+    price = (price * 0.95) + 150000
+
+    price = max(50000, round(price, 2))
+
+    print("RAW OUTPUT:", log_pred)
+    print("FINAL CALIBRATED PRICE:", price)
+
+    # ==============================
+    # SAVE DB
+    # ==============================
+    pred = CarPrediction(
+        user_id=current_user.id,
+        name=name.strip(),
+        year=year,
+        km_driven=km_driven,
+        fuel=fuel,
+        seller_type=seller_type,
+        transmission=transmission,
+        owner=owner,
+        mileage=mileage,
+        engine=engine,
+        max_power=max_power,
+        seats=seats,
+        damage_score=damage_score,
+        predicted_price=price,
+    )
+    db.add(pred)
+    db.flush()
+
+    car = Car(
+        title=name,
+        brand=name.split()[0],
+        model=" ".join(name.split()[1:]),
+        year=year,
+        price=price,
+        description=f"{name} ({year}) | {km_driven} km | {fuel} | {transmission} | {owner}",
+        owner_id=current_user.id,
+        prediction_id=pred.id,
+        image=image_paths[0],
+        images=image_paths,
+        fuel=fuel,
+        transmission=transmission,
+        km_driven=km_driven,
+        damage_score=damage_score,
+    )
+
+    db.add(car)
+    db.commit()
+
+    return {
+        "predicted_price": price,
+        "damage_score": damage_score,
+        "message": "Car listed successfully",
+    }
+
+@router.post("/{car_id}/test-drive")
+def request_test_drive(
+    car_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # check car exists
+    car = db.query(Car).filter(Car.id == car_id).first()
+    if not car:
+        raise HTTPException(status_code=404, detail="Car not found")
+
+    # create request
+    request = TestDriveRequest(
+        user_id=current_user.id,
+        car_id=car_id
+    )
+
+    db.add(request)
+    db.commit()
+    db.refresh(request)
+
+    return {"message": "Test drive requested successfully"}

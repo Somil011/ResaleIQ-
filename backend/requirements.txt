@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+sqlalchemy
+psycopg2-binary
+pydantic[email]
+pydantic-settings
+passlib[bcrypt]
+python-jose[cryptography]
+python-multipart
+# ML dependencies
+joblib
+scikit-learn==1.6.1
+pandas
+numpy
+tensorflow
+Pillow
