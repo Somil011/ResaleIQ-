@@ -11,24 +11,19 @@ POST /api/cars/predict-and-list
 """
 
 import datetime
+import math
 import os
 import uuid
-import pandas as pd
-import numpy as np
 from typing import List
-from fastapi import APIRouter, Depends, Form, File, UploadFile, HTTPException, status
+from fastapi import APIRouter, Depends, Form, File, UploadFile, HTTPException
 from sqlalchemy.orm import Session
 
 from app.models.car import Car
 from app.models.user import User
 from app.models.prediction import CarPrediction
-from app.schemas.car import PredictAndListResponse
+from app.schemas.car import PredictAndListResponse, CarResponse
 from app.api.dependencies import get_current_user, get_db
-from app.ml_models.model_loader import price_model, get_damage_score
-
-from typing import List
-from app.schemas.car import CarResponse
-from fastapi import HTTPException
+from app.ml_models.model_loader import get_price_model, get_damage_score
 
 from app.models.test_drive import TestDriveRequest
 
@@ -77,6 +72,8 @@ def build_feature_df(
     mileage_clipped = max(min(float(mileage), 30.0), 5.0)
     km_driven_clipped = max(min(float(km_driven), 200000.0), 1000.0)
 
+    import pandas as pd
+
     data = {
         "name": [name.strip()],
         "km_driven": [km_driven_clipped],
@@ -118,6 +115,9 @@ async def predict_and_list_car(
     # ==============================
     # IMAGE SAVE
     # ==============================
+    if not images:
+        raise HTTPException(status_code=400, detail="At least one car image is required")
+
     UPLOAD_DIR = "uploads"
     os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -125,23 +125,35 @@ async def predict_and_list_car(
     first_image_bytes = None
 
     for i, image in enumerate(images):
-        ext = os.path.splitext(image.filename)[1]
+        ext = os.path.splitext(image.filename or "")[1]
         filename = f"{uuid.uuid4()}{ext}"
         path = os.path.join(UPLOAD_DIR, filename)
 
-        content = await image.read()
+        try:
+            content = await image.read()
+        finally:
+            await image.close()
+
         if i == 0:
             first_image_bytes = content
 
         with open(path, "wb") as f:
             f.write(content)
+        del content
 
         image_paths.append(f"/uploads/{filename}")
+
+    if not first_image_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty")
+
+    # Load price model before TFLite interpreter to keep cold-start peak RAM minimal
+    loaded_price_model = get_price_model()
 
     # ==============================
     # DAMAGE MODEL
     # ==============================
     damage_score = get_damage_score(first_image_bytes)
+    first_image_bytes = None
 
     # ==============================
     # FEATURE ENGINEERING
@@ -171,7 +183,7 @@ async def predict_and_list_car(
     # ==============================
     print("\n🚨 MODEL INPUT")
     print(df.to_dict())
-    print("EXPECTED:", price_model.feature_names_in_)
+    print("EXPECTED:", loaded_price_model.feature_names_in_)
 
     # 🚨 DEBUG: Force validation
     if df["car_age"].iloc[0] > 50:
@@ -180,10 +192,10 @@ async def predict_and_list_car(
     # ==============================
     # PREDICTION
     # ==============================
-    log_pred = price_model.predict(df)[0]
+    log_pred = loaded_price_model.predict(df)[0]
 
     # Convert from log scale
-    price = float(np.exp(log_pred))
+    price = math.exp(float(log_pred))
 
     # 🔥 CALIBRATION LAYER
     price = price * 1.2
