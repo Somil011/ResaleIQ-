@@ -3,6 +3,7 @@ import { Trash2, ShoppingBag, ArrowRight, Loader2, CheckCircle2 } from 'lucide-r
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import api from '../api/axios';
+import { resolveCarImageUrl } from '../utils/imageUrl';
 
 export function CartPage() {
   const navigate = useNavigate();
@@ -141,7 +142,7 @@ export function CartPage() {
                     <div className="flex flex-col md:flex-row gap-8">
                       <div className="relative w-full md:w-56 h-40 rounded-2xl overflow-hidden shadow-2xl">
                         <img
-                          src={`http://localhost:8000${item.car.image}`}
+                          src={resolveCarImageUrl(item.car.image)}
                           alt={item.car.title}
                           className="w-full h-full object-cover transform group-hover:scale-110 transition-transform duration-700"
                           onError={(e) => {

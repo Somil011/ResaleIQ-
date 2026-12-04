@@ -12,11 +12,10 @@ POST /api/cars/predict-and-list
 
 import datetime
 import math
-import os
-import uuid
 from typing import List
 from fastapi import APIRouter, Depends, Form, File, UploadFile, HTTPException
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.models.car import Car
 from app.models.user import User
@@ -24,6 +23,16 @@ from app.models.prediction import CarPrediction
 from app.schemas.car import PredictAndListResponse, CarResponse
 from app.api.dependencies import get_current_user, get_db
 from app.ml_models.model_loader import get_price_model, get_damage_score
+from app.services.cloudinary_service import (
+    CloudinaryConfigError,
+    CloudinaryUploadError,
+    ImageValidationError,
+    MAX_IMAGES_PER_UPLOAD,
+    delete_cloudinary_images,
+    ensure_cloudinary_configured,
+    upload_car_image,
+    validate_image_bytes,
+)
 
 from app.models.test_drive import TestDriveRequest
 
@@ -113,155 +122,186 @@ async def predict_and_list_car(
 ):
 
     # ==============================
-    # IMAGE SAVE
+    # UPLOAD VALIDATION & CLOUDINARY
     # ==============================
     if not images:
         raise HTTPException(status_code=400, detail="At least one car image is required")
 
-    UPLOAD_DIR = "uploads"
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    if len(images) > MAX_IMAGES_PER_UPLOAD:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Maximum {MAX_IMAGES_PER_UPLOAD} images allowed per listing",
+        )
 
-    image_paths = []
-    first_image_bytes = None
+    try:
+        ensure_cloudinary_configured()
+    except CloudinaryConfigError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    for i, image in enumerate(images):
-        ext = os.path.splitext(image.filename or "")[1]
-        filename = f"{uuid.uuid4()}{ext}"
-        path = os.path.join(UPLOAD_DIR, filename)
+    image_urls: List[str] = []
+    uploaded_public_ids: List[str] = []
+    damage_score: float = 0.0
+    loaded_price_model = None
 
-        try:
-            content = await image.read()
-        finally:
-            await image.close()
+    try:
+        for i, image in enumerate(images):
+            try:
+                content = await image.read()
+            finally:
+                await image.close()
 
-        if i == 0:
-            first_image_bytes = content
+            validate_image_bytes(
+                content,
+                content_type=image.content_type,
+                filename=image.filename,
+            )
 
-        with open(path, "wb") as f:
-            f.write(content)
-        del content
+            if i == 0:
+                # Load price model before TFLite interpreter to keep cold-start peak RAM minimal
+                loaded_price_model = get_price_model()
+                # Run TFLite damage detection on the first image bytes before releasing them
+                damage_score = get_damage_score(content)
 
-        image_paths.append(f"/uploads/{filename}")
+            secure_url, public_id = await run_in_threadpool(
+                upload_car_image,
+                content,
+                image.filename,
+            )
+            del content
 
-    if not first_image_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded image file is empty")
+            image_urls.append(secure_url)
+            uploaded_public_ids.append(public_id)
 
-    # Load price model before TFLite interpreter to keep cold-start peak RAM minimal
-    loaded_price_model = get_price_model()
+        # ==============================
+        # FEATURE ENGINEERING
+        # ==============================
+        current_year = datetime.datetime.now().year
+        car_age = current_year - year
 
-    # ==============================
-    # DAMAGE MODEL
-    # ==============================
-    damage_score = get_damage_score(first_image_bytes)
-    first_image_bytes = None
+        # ==============================
+        # BUILD FEATURES
+        # ==============================
+        df = build_feature_df(
+            name,
+            km_driven,
+            fuel,
+            seller_type,
+            transmission,
+            owner,
+            mileage,
+            engine,
+            max_power,
+            seats,
+            car_age,
+        )
 
-    # ==============================
-    # FEATURE ENGINEERING
-    # ==============================
-    current_year = datetime.datetime.now().year
-    car_age = current_year - year
+        # ==============================
+        # 🔥 DEBUG PRINT
+        # ==============================
+        print("\n🚨 MODEL INPUT")
+        print(df.to_dict())
+        print("EXPECTED:", loaded_price_model.feature_names_in_)
 
-    # ==============================
-    # BUILD FEATURES
-    # ==============================
-    df = build_feature_df(
-        name,
-        km_driven,
-        fuel,
-        seller_type,
-        transmission,
-        owner,
-        mileage,
-        engine,
-        max_power,
-        seats,
-        car_age,
-    )
+        # 🚨 DEBUG: Force validation
+        if df["car_age"].iloc[0] > 50:
+            raise ValueError("❌ car_age is wrong")
 
-    # ==============================
-    # 🔥 DEBUG PRINT
-    # ==============================
-    print("\n🚨 MODEL INPUT")
-    print(df.to_dict())
-    print("EXPECTED:", loaded_price_model.feature_names_in_)
+        # ==============================
+        # PREDICTION
+        # ==============================
+        log_pred = loaded_price_model.predict(df)[0]
 
-    # 🚨 DEBUG: Force validation
-    if df["car_age"].iloc[0] > 50:
-        raise ValueError("❌ car_age is wrong")
+        # Convert from log scale
+        price = math.exp(float(log_pred))
 
-    # ==============================
-    # PREDICTION
-    # ==============================
-    log_pred = loaded_price_model.predict(df)[0]
+        # 🔥 CALIBRATION LAYER
+        price = price * 1.2
 
-    # Convert from log scale
-    price = math.exp(float(log_pred))
+        # 🔥 SEGMENT-BASED ADJUSTMENT
+        if "fortuner" in name.lower():
+            price *= 1.1
+        elif "suv" in name.lower():
+            price *= 1.08
 
-    # 🔥 CALIBRATION LAYER
-    price = price * 1.2
+        # 🔥 STABILIZATION (LATEST TUNING)
+        # Less aggressive damping for realistic market range
+        price = (price * 0.95) + 150000
 
-    # 🔥 SEGMENT-BASED ADJUSTMENT
-    if "fortuner" in name.lower():
-        price *= 1.1
-    elif "suv" in name.lower():
-        price *= 1.08
+        price = max(50000, round(price, 2))
 
-    # 🔥 STABILIZATION (LATEST TUNING)
-    # Less aggressive damping for realistic market range
-    price = (price * 0.95) + 150000
+        print("RAW OUTPUT:", log_pred)
+        print("FINAL CALIBRATED PRICE:", price)
 
-    price = max(50000, round(price, 2))
+        # ==============================
+        # SAVE DB
+        # ==============================
+        pred = CarPrediction(
+            user_id=current_user.id,
+            name=name.strip(),
+            year=year,
+            km_driven=km_driven,
+            fuel=fuel,
+            seller_type=seller_type,
+            transmission=transmission,
+            owner=owner,
+            mileage=mileage,
+            engine=engine,
+            max_power=max_power,
+            seats=seats,
+            damage_score=damage_score,
+            predicted_price=price,
+        )
+        db.add(pred)
+        db.flush()
 
-    print("RAW OUTPUT:", log_pred)
-    print("FINAL CALIBRATED PRICE:", price)
+        car = Car(
+            title=name,
+            brand=name.split()[0],
+            model=" ".join(name.split()[1:]),
+            year=year,
+            price=price,
+            description=f"{name} ({year}) | {km_driven} km | {fuel} | {transmission} | {owner}",
+            owner_id=current_user.id,
+            prediction_id=pred.id,
+            image=image_urls[0],
+            images=image_urls,
+            fuel=fuel,
+            transmission=transmission,
+            km_driven=km_driven,
+            damage_score=damage_score,
+        )
 
-    # ==============================
-    # SAVE DB
-    # ==============================
-    pred = CarPrediction(
-        user_id=current_user.id,
-        name=name.strip(),
-        year=year,
-        km_driven=km_driven,
-        fuel=fuel,
-        seller_type=seller_type,
-        transmission=transmission,
-        owner=owner,
-        mileage=mileage,
-        engine=engine,
-        max_power=max_power,
-        seats=seats,
-        damage_score=damage_score,
-        predicted_price=price,
-    )
-    db.add(pred)
-    db.flush()
+        db.add(car)
+        db.commit()
 
-    car = Car(
-        title=name,
-        brand=name.split()[0],
-        model=" ".join(name.split()[1:]),
-        year=year,
-        price=price,
-        description=f"{name} ({year}) | {km_driven} km | {fuel} | {transmission} | {owner}",
-        owner_id=current_user.id,
-        prediction_id=pred.id,
-        image=image_paths[0],
-        images=image_paths,
-        fuel=fuel,
-        transmission=transmission,
-        km_driven=km_driven,
-        damage_score=damage_score,
-    )
-
-    db.add(car)
-    db.commit()
-
-    return {
-        "predicted_price": price,
-        "damage_score": damage_score,
-        "message": "Car listed successfully",
-    }
+        return {
+            "predicted_price": price,
+            "damage_score": damage_score,
+            "message": "Car listed successfully",
+        }
+    except HTTPException:
+        db.rollback()
+        if uploaded_public_ids:
+            await run_in_threadpool(delete_cloudinary_images, uploaded_public_ids)
+        raise
+    except ImageValidationError as exc:
+        db.rollback()
+        if uploaded_public_ids:
+            await run_in_threadpool(delete_cloudinary_images, uploaded_public_ids)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CloudinaryConfigError as exc:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except CloudinaryUploadError as exc:
+        db.rollback()
+        if uploaded_public_ids:
+            await run_in_threadpool(delete_cloudinary_images, uploaded_public_ids)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception as exc:
+        db.rollback()
+        if uploaded_public_ids:
+            await run_in_threadpool(delete_cloudinary_images, uploaded_public_ids)
+        raise HTTPException(status_code=500, detail=f"Failed to process car listing: {exc}") from exc
 
 @router.post("/{car_id}/test-drive")
 def request_test_drive(

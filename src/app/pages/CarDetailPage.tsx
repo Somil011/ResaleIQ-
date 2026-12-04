@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import api from '../api/axios';
+import { resolveCarImageUrl } from '../utils/imageUrl';
 
 export function CarDetailPage() {
   const { id } = useParams();
@@ -125,7 +126,7 @@ export function CarDetailPage() {
                     initial={{ opacity: 0 }}
                     animate={{ opacity: 1 }}
                     exit={{ opacity: 0 }}
-                    src={`http://localhost:8000${galleryImages[activeImage]}`}
+                    src={resolveCarImageUrl(galleryImages[activeImage])}
                     alt={car.title}
                     className="w-full h-full object-cover"
                     onError={(e) => {
@@ -159,7 +160,7 @@ export function CarDetailPage() {
                         activeImage === idx ? 'border-[#fb8500]' : 'border-transparent'
                       }`}
                     >
-                      <img src={`http://localhost:8000${img}`} className="w-full h-full object-cover" />
+                      <img src={resolveCarImageUrl(img)} className="w-full h-full object-cover" />
                       {activeImage !== idx && <div className="absolute inset-0 bg-black/40" />}
                     </button>
                   ))}

@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { Search, MapPin, BadgeCheck, SlidersHorizontal, ArrowUpRight } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import api from '../api/axios';
+import { resolveCarImageUrl } from '../utils/imageUrl';
 
 export function MarketplacePage() {
   const [searchQuery, setSearchQuery] = useState('');
@@ -124,7 +125,7 @@ export function MarketplacePage() {
                     <div className="relative h-[280px] w-full overflow-hidden shrink-0">
                       <div className="absolute inset-0 bg-gradient-to-t from-[#0c0e14] via-transparent to-transparent z-10" />
                       <img
-                        src={`http://localhost:8000${car.image}`}
+                        src={resolveCarImageUrl(car.image)}
                         alt={car.title}
                         className="w-full h-full object-cover transform scale-105 group-hover:scale-110 transition-transform duration-700 ease-out"
                         onError={(e) => {
