@@ -1,7 +1,9 @@
 import axios from 'axios';
 
 // Base URL for the FastAPI backend. You can change this if your backend is hosted elsewhere.
-const API_BASE_URL = 'http://localhost:8000';
+const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || 'http://localhost:8000/api'
+).replace(/\/api\/?$/, '');
 
 const api = axios.create({
   baseURL: API_BASE_URL,
